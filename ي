@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="ar">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Geometry Dash - نسخة خفيفة</title>
+<style>
+  :root{--bg:#0b1020;--fg:#e6f0ff;--accent:#ff4d6d}
+  html,body{height:100%;margin:0;font-family:Inter, system-ui, Arial, sans-serif;direction:rtl}
+  body{background:linear-gradient(180deg,#071022,#0b1020);color:var(--fg);display:flex;align-items:center;justify-content:center;padding:20px}
+  .wrap{width:900px;max-width:95%;background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,0.6);overflow:hidden}
+  header{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid rgba(255,255,255,0.03)}
+  h1{font-size:18px;margin:0}
+  .controls{display:flex;gap:8px;align-items:center}
+  button{background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--fg);padding:8px 12px;border-radius:8px;cursor:pointer}
+  button:hover{border-color:rgba(255,255,255,0.12);}
+  canvas{display:block;background:linear-gradient(180deg,#071022,#092033);width:100%;height:480px}
+  .hud{display:flex;gap:12px;align-items:center;padding:12px 18px;border-top:1px solid rgba(255,255,255,0.02);font-size:14px}
+  .muted{opacity:0.5}
+  .small{font-size:13px;color:rgba(230,240,255,0.8)}
+  .credit{padding:10px 18px;font-size:13px;color:rgba(230,240,255,0.7)}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Geometry Dash - نسخة خفيفة (مستوى صعب)</h1>
+      <div class="controls">
+        <button id="btnRestart">إعادة تشغيل</button>
+        <button id="btnToggleMusic">إيقاف/تشغيل الموسيقى</button>
+      </div>
+    </header>
+
+    <canvas id="game" width="900" height="480"></canvas>
+
+    <div class="hud">
+      <div>نقاط: <span id="score">0</span></div>
+      <div>محاولات: <span id="tries">0</span></div>
+      <div id="status" class="small">اضغط أو اضغط المسافة للقفز</div>
+    </div>
+
+    <div class="credit small">
+      اللحن مُولَّد برمجياً عبر Web Audio API — إذا أردت أغنية معينة، ارفع ملف mp3 أو استبدل الكود الصوتي.
+    </div>
+  </div>
+
+<script>
+/* --- إعدادات عامة --- */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+let scoreEl = document.getElementById('score');
+let triesEl = document.getElementById('tries');
+let statusEl = document.getElementById('status');
+let btnRestart = document.getElementById('btnRestart');
+let btnToggleMusic = document.getElementById('btnToggleMusic');
+
+let score = 0;
+let tries = 0;
+
+/* --- فيزيائية الشخصية --- */
+const GRAVITY = 1500; // px/s^2
+const JUMP_V = -620;  // initial jump velocity px/s
+
+/* --- اللاعب --- */
+const player = {
+  x: 120,
+  y: H - 110,
+  w: 36,
+  h: 36,
+  vy: 0,
+  grounded: false,
+  alive: true
+};
+
+/* --- المشهد / مستوى صعب --- */
+const scrollSpeed = 420; // px/s (سريع لرفع الصعوبة)
+let offset = 0; // مسافة التمرير
+let obstacles = []; // مصفوفة العقبات
+const groundY = H - 64;
+
+/* دالة لصنع مستوى "صعب": كثافة عالية، فواصل صغيرة، عقبات متحركة */
+function generateHardLevel(seed=1) {
+  obstacles = [];
+  // نستخدم مولد بسيط لإعادة إنتاج نفس المستوى لو أردت
+  function rand() {
+    seed = (seed * 9301 + 49297) % 233280;
+    return seed / 233280;
+  }
+  let x = 500; // بداية أول عقبة
+  // ننتج عدد كبير من العقبات حتى طول معين
+  while (x < 8000) {
+    const typeRand = rand();
+    if (typeRand < 0.6) {
+      // عقبة عادية (عمود)
+      const h = 40 + Math.floor(rand() * 160); // ارتفاع متغيّر
+      obstacles.push({type:'spike', x, w:40, h, y: groundY - h, moving:false});
+      x += 180 + Math.floor(rand()*140); // مسافة قصيرة => صعوبة
+    } else {
+      // عقبة متحركة (تتحرك عمودي)
+      const h = 48 + Math.floor(rand() * 120);
+      const amp = 20 + Math.floor(rand()*60);
+      const speed = 1 + rand()*2;
+      obstacles.push({type:'moving', x, w:48, h, y: groundY - h - amp, moving:true, amp, speed, phase:rand()*Math.PI*2});
+      x += 220 + Math.floor(rand()*160);
+    }
+
+    // أحياناً نضع سلسلة من spikes قصيرة ومتتالية (تحدي رد الفعل)
+    if (rand() < 0.25) {
+      const chainLen = 2 + Math.floor(rand()*3);
+      for (let i=0;i<chainLen;i++){
+        obstacles.push({type:'spike', x, w:36, h: 60, y: groundY - 60, moving:false});
+        x += 90;
+      }
+    }
+  }
+
+  // إضافة مساحات خط النهاية (يرجع المستوى إلى البداية عند نفاد العقبات)
+  // (نعاود التوليد في إعادة التشغيل)
+}
+
+/* --- إصطدام مستطيل بمستطيل --- */
+function rectColl(a,b){
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+/* --- إعادة تشغيل --- */
+function resetGame() {
+  score = 0;
+  scoreEl.textContent = score;
+  tries++;
+  triesEl.textContent = tries;
+  offset = 0;
+  player.y = groundY - player.h;
+  player.vy = 0;
+  player.grounded = true;
+  player.alive = true;
+  statusEl.textContent = 'انطلق! حاول البقاء على قيد الحياة';
+  generateHardLevel( Math.floor(Math.random()*10000) );
+}
+
+/* --- أحداث إطلاق القفز --- */
+function jump() {
+  if (!player.alive) return;
+  if (player.grounded) {
+    player.vy = JUMP_V;
+    player.grounded = false;
+    // صوت صغير للقفز
+    playSfx('jump');
+  }
+}
+
+/* --- تحكم المستخدم --- */
+window.addEventListener('keydown', (e)=>{
+  if (e.code === 'Space' || e.code === 'ArrowUp') {
+    e.preventDefault();
+    jump();
+  }
+  if (e.code === 'KeyR') resetGame();
+});
+canvas.addEventListener('mousedown', (e)=> jump());
+canvas.addEventListener('touchstart', (e)=>{ e.preventDefault(); jump(); }, {passive:false});
+
+btnRestart.addEventListener('click', ()=> resetGame());
+
+/* --- تحديث و رسم اللعبة --- */
+let last = null;
+function update(ts){
+  if (!last) last = ts;
+  const dt = Math.min(0.033, (ts - last)/1000); // dt cap ~33ms
+  last = ts;
+
+  if (player.alive) {
+    offset += scrollSpeed * dt;
+    // فيزيائية اللاعب
+    player.vy += GRAVITY * dt;
+    player.y += player.vy * dt;
+
+    // قيد على الأرض
+    if (player.y + player.h >= groundY) {
+      player.y = groundY - player.h;
+      player.vy = 0;
+      player.grounded = true;
+    } else {
+      player.grounded = false;
+    }
+
+    // تحديث العقبات المتحركة
+    for (let ob of obstacles) {
+      if (ob.moving) {
+        ob.y = (groundY - ob.h - ob.amp) + Math.sin((offset/100)*ob.speed + ob.phase) * ob.amp;
+      }
+      // اصطدام: نحسب موضع العقبة على الشاشة (بعد الطرح offset)
+      const screenX = ob.x - offset;
+      // قريب؟ احسب الاصطدام
+      if (screenX < W && screenX + ob.w > -100) {
+        const obRect = {x: screenX, y: ob.y, w: ob.w, h: ob.h};
+        const plRect = {x: player.x, y: player.y, w: player.w, h: player.h};
+        if (rectColl(plRect, obRect)) {
+          // اصطدام -> موت
+          player.alive = false;
+          statusEl.textContent = 'ماتت! اضغط إعادة تشغيل أو R';
+          playSfx('hit');
+        }
+      }
+    }
+
+    // اجتياز العقبة = نقاط
+    // نحسب أي عقبة كان player قد تجاوزها في هذه الإطارة ونزيد النقطة
+    for (let ob of obstacles) {
+      if (!ob.passed) {
+        if (ob.x + ob.w < offset + player.x) {
+          ob.passed = true;
+          score++;
+          scoreEl.textContent = score;
+          // مع زيادة النقاط، نرفع الصعوبة الطفيفة (تسريع) — لكن جداً بسيط للحفاظ على قابلية اللعب
+          // scrollSpeed += 0; // تعطيل التغيير للإبقاء على مستوى ثابت
+        }
+      }
+    }
+  }
+
+  draw();
+  requestAnimationFrame(update);
+}
+
+/* --- رسم --- */
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  // بخلفية نمطية
+  // سماء
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, '#071022');
+  g.addColorStop(1, '#08162a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // خطوط خلفية متحركة لإحساس بالسرعة
+  ctx.save();
+  ctx.globalAlpha = 0.08;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1;
+  for (let i=0;i<30;i++){
+    const x = ((i*140 - (offset*0.4) % 140) + W) % W;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x+40, H);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // أرض
+  ctx.fillStyle = '#101825';
+  ctx.fillRect(0, groundY, W, H-groundY);
+
+  // رسم اللاعب
+  ctx.save();
+  ctx.fillStyle = '#ffce3a';
+  if (!player.alive) ctx.globalAlpha = 0.6;
+  ctx.fillRect(player.x, player.y, player.w, player.h);
+  // لمعة
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.strokeRect(player.x+2, player.y+2, player.w-4, player.h-4);
+  ctx.restore();
+
+  // رسم العقبات
+  for (let ob of obstacles) {
+    const sx = Math.floor(ob.x - offset);
+    if (sx < -200 || sx > W+200) continue; // لا نرسم البعيد
+    if (ob.type === 'spike') {
+      // رسم عمود مع مثلث spike
+      ctx.fillStyle = '#e74c3c';
+      ctx.fillRect(sx, ob.y, ob.w, ob.h);
+      // مثلث spike في الأعلى/الجانب
+      ctx.fillStyle = '#c2362b';
+      ctx.beginPath();
+      ctx.moveTo(sx, ob.y);
+      ctx.lineTo(sx + ob.w/2, ob.y - ob.w/2);
+      ctx.lineTo(sx+ob.w, ob.y);
+      ctx.closePath();
+      ctx.fill();
+    } else if (ob.type === 'moving') {
+      ctx.fillStyle = '#6dd3b6';
+      ctx.fillRect(sx, ob.y, ob.w, ob.h);
+      ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+      ctx.strokeRect(sx+1, ob.y+1, ob.w-2, ob.h-2);
+    }
+  }
+
+  // حد الأفق البعيد
+  ctx.fillStyle = 'rgba(255,255,255,0.02)';
+  ctx.fillRect(0, groundY-2, W, 2);
+}
+
+/* --- أصوات بسيطة باستخدام Web Audio (موسيقى + تأثيرات) --- */
+let audioCtx;
+let musicOn = true;
+let masterGain;
+
+function initAudio(){
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.8;
+  masterGain.connect(audioCtx.destination);
+  // بدء المقطوعة الخلفية
+  startMusic();
+}
+
+let musicNodes = [];
+function startMusic(){
+  if (!audioCtx) return;
+  stopMusic();
+  // نخلق نمط لحن بسيط مع عدة نغمات متكررة (hard level -> إيقاع سريع)
+  const bpm = 135;
+  const beat = 60 / bpm;
+  const baseTime = audioCtx.currentTime + 0.05;
+  const pattern = [0, 3, 5, 7, 10, 7, 5, 3]; // مسافة نغمية (مقياس)
+  for (let p=0;p<pattern.length;p++){
+    const t = baseTime + p * beat * 0.5;
+    const freq = 220 * Math.pow(2, pattern[p]/12);
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.value = freq;
+    g.gain.value = 0;
+    osc.connect(g); g.connect(masterGain);
+    // ADSR بسيط
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.12, t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, t + beat*0.45);
+    osc.start(t);
+    osc.stop(t + beat*0.5);
+    musicNodes.push(osc);
+  }
+
+  // طبلة بسيطة متكررة (kick)
+  const loopLen = pattern.length * beat * 0.5;
+  let repeats = 8;
+  for (let i=0;i<repeats;i++){
+    const t = baseTime + i*loopLen;
+    const b = audioCtx.createOscillator();
+    const bg = audioCtx.createGain();
+    b.type = 'sine';
+    b.frequency.value = 60;
+    bg.gain.value = 0;
+    b.connect(bg); bg.connect(masterGain);
+    bg.gain.setValueAtTime(0.0001, t);
+    bg.gain.exponentialRampToValueAtTime(0.6, t+0.005);
+    bg.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+    b.start(t);
+    b.stop(t + 0.15);
+    musicNodes.push(b);
+  }
+
+  // إعادة جدولة للمواصلة كحل مؤقت: نعيد استدعاء بعد المدة (loop)
+  // نستخدم setTimeout لتكرار "startMusic" - هذا أسلوب بسيط بدل إنشاء جدول معقد.
+  const loopMs = Math.max(1000, Math.floor(loopLen * 1000));
+  // نطلق مؤقت يعيد بناء الجزء التالي قبل انتهائه
+  musicLoopTimer = setTimeout(()=> {
+    if (musicOn) startMusic();
+  }, loopMs - 200);
+}
+
+function stopMusic(){
+  if (musicLoopTimer) { clearTimeout(musicLoopTimer); musicLoopTimer = null; }
+  if (musicNodes && musicNodes.length) {
+    for (let n of musicNodes) {
+      try { n.stop?.(); } catch(e){}
+    }
+    musicNodes = [];
+  }
+}
+
+/* تأثيرات صوتية قصيرة */
+function playSfx(name){
+  if (!audioCtx || !musicOn) return;
+  const t = audioCtx.currentTime;
+  if (name === 'jump') {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'triangle';
+    o.frequency.value = 550;
+    g.gain.value = 0;
+    o.connect(g); g.connect(masterGain);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.12, t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, t+0.25);
+    o.start(t); o.stop(t+0.3);
+  } else if (name === 'hit') {
+    const b = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    b.type = 'sine';
+    b.frequency.value = 120;
+    g.gain.value = 0;
+    b.connect(g); g.connect(masterGain);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.6, t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t+0.8);
+    b.start(t); b.stop(t+0.9);
+  }
+}
+
+/* --- تهيئة و تشغيل --- */
+function start() {
+  initAudio();
+  // بدأ اللعبة
+  resetGame();
+  requestAnimationFrame(update);
+}
+
+// تفعيل/تعطيل الموسيقى
+btnToggleMusic.addEventListener('click', ()=>{
+  if (!audioCtx) initAudio();
+  musicOn = !musicOn;
+  if (!musicOn) { stopMusic(); masterGain.gain.value = 0; btnToggleMusic.textContent = 'تشغيل الموسيقى'; }
+  else { masterGain.gain.value = 0.8; startMusic(); btnToggleMusic.textContent = 'إيقاف/تشغيل الموسيقى'; }
+});
+
+/* --- وقف مؤقت لوضع التركيز لإيقاف الصوت إن لم يكن المستخدم تفاعل — لمتصفحات صارمة --- */
+document.addEventListener('click', function ensureAudioStarted() {
+  if (!audioCtx) initAudio();
+  document.removeEventListener('click', ensureAudioStarted);
+});
+
+// بدء
+start();
+
+</script>
+</body>
+</html>
